@@ -145,6 +145,122 @@ penalized_race("HOUST")
 
 # In predicting HOUST, lasso has a lower RMSE than ridge, indicating that it performs better. This is likely a result of the ridge model's tendency to shrink the impact of its parameters toward zero. Given that we know this month's value is the single best predictor of next month's value, models like lasso and AR(1) that can account for this kind of influence are better predictive models in this situation.
 
+#3.1a
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,          # peak half-hourly demand (GW)
+            Temp = max(Temperature),           # daily max temperature (C)
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),       # day of the week
+         Lag1 = lag(Peak, 1),                  # yesterday's peak
+         Lag7 = lag(Peak, 7),                  # peak one week ago
+         TempLag1 = lag(Temp, 1)) |>           # yesterday's max temperature
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+
+#3.1b
+plot(elec$Temp, elec$Peak,
+     main = "Peak vs. Temperature",
+     xlab = "Temperature",
+     ylab = "Peak",
+     pch = 19,
+     col = "hotpink")
+
+# It has this curve because the highest and lowest temperatures imply greater electricity demand to either cool or warm buildings, meaning that we see curvature where the middle temperatures require the lowest peak electricity demand.
+
+#3.2
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
+
+# The code tries twelve combinations, with the winning value being the combination of Depth = 2, ETA = 0.3, and Rounds = 100. In general, deeper trees do worse.
+
+#3.3a
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+elec_accuracy(elec_fc)
+
+# Of the five models put through the horse race, the boosting model performs the best, with an RMSE of 0.318. These results demonstrate a more nuanced prediction than what we found in class for total daily demand because it accounts for the specific moment in which the grid experiences the most usage that day. If a grid cannot handle that moment, then the predicition of total daily usage is near-useless.
+
+#3.3b
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
+
+# I see that for each of the days in 2014 where the peak was higher than the 2012-2013 peak, both the forest and boosting models estimated a value lower than the 2012-2013 peak and therefore had no chance of estimating accurately the 2014 peak on that day. Although trees are a non-linear appraoch to economic forecasting, they can struggle to predict values outside of the range of previous values. In this instance, this led to an underestimation of peak electricity demand, which would be very important to a grid operator because they may now be inadequately prepared to handle that date's electricity demand because of inaccurate modeling. This could result in power shortages for many individuals and impact things like public safety.
+
+#3.4
+features2 <- c(features, "TempLag1")       # add yesterday's temperature
+
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+elec_accuracy(elec_fc2)
+
+# After adding TempLag1, the quadratic model now has better predictive power than the boosted model. The quadratic model's RMSE decreased by 0.065, and the boosted model's RMSE shrank by 0.018. This reflects how, while fancier models can help draw out forecastable material from datasets, building more efficient, better features is essential to properly use this material and extract as much predicitve power as possible.
+
+
+
+
+
+
+
 
 
 
