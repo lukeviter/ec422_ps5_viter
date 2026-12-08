@@ -91,6 +91,7 @@ unrate_results <- tibble(
   RMSE = sqrt(c(mean(e_ar^2), mean(e_ridge^2), mean(e_lasso^2))),
   MAE = c(mean(abs(e_ar)), mean(abs(e_ridge)), mean(abs(e_lasso))))
 unrate_results
+saveRDS(unrate_results, "results/unrate_results.rds")
 
 # There are three forecasting models in this horse race. The lasso model has the lowest RMSE and therefore the best assumed predictive power, reducing the RMSE 10.53% relative to the AR(1) model.
 
@@ -139,6 +140,9 @@ penalized_race <- function(target) {
          RMSE_ridge = sqrt(mean(e_ridge^2)),
          RMSE_lasso = sqrt(mean(e_lasso^2)))
 }
+
+saveRDS(penalized_race("UNRATE"), "results/penalized_race(UNRATE).rds")
+saveRDS(penalized_race("HOUST"), "results/penalized_race(HOUST).rds")
 
 penalized_race("UNRATE")    # should match your results in 2.4
 penalized_race("HOUST")
@@ -189,7 +193,7 @@ xgb_grid <- arrange(xgb_grid, val_rmse)
 xgb_grid
 best <- xgb_grid[1, ]
 
-# The code tries twelve combinations, with the winning value being the combination of Depth = 2, ETA = 0.3, and Rounds = 100. In general, deeper trees do worse.
+# The code tries twelve combinations, with the winning set being the combination of Depth = 2, ETA = 0.3, and Rounds = 100. In general, deeper trees do worse.
 
 #3.3a
 test_dates <- elec$Date[year(elec$Date) == 2014]
@@ -330,8 +334,8 @@ rec_fc_3 |>
 # In general, the forecast gives no warning that a recession is on the way before one is officially declared to have begun. The probability begins to rise usually in the middle of the period marked to be a recession, or just after (in the case of COVID-19). As such, policy makers must consider the forecast continuously rather than assuming it to be the best predictor of the odds of a recession happening. This implies that policymakers should undertake consistent reviews of the economy in order to determine when a recession may be most likely to occur.
 
 #4.4b
-roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
-plot(roc_3, legacy.axes = TRUE)
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE, color = "hotpink")
+plot(roc_3, legacy.axes = TRUE, color = "hotpink")
 
 rec_fc_3 |>
   mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>

@@ -1,0 +1,440 @@
+---
+title: "Problem Set 5"
+author: "Luke Viter"
+date: today
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+**GitHub Repository:** <https://github.com/lukeviter/ec422_ps5_viter.git>
+
+## Penalized Regression
+
+### 2.1
+
+#### a. 
+
+```{r}
+#| include: false
+
+library(tidyverse)
+library(fpp3)
+library(glmnet)
+library(ranger)
+library(xgboost)
+library(fredr)
+library(pROC)
+
+fm <- read_csv("data/fredmd_transformed.csv", show_col_types = FALSE)
+dim(fm)
+
+fm_u <- fm |>
+  mutate(y_next = lead(UNRATE)) |>     # next month's change in the unemployment rate
+  filter(!is.na(y_next))
+
+X <- fm_u |> select(-date, -y_next) |> as.matrix()   # predictors: all series this month
+y <- fm_u$y_next                                     # target: next month's change
+
+train <- fm_u$date < as.Date("1979-12-01")                                     # 1960-1979
+val   <- fm_u$date >= as.Date("1979-12-01") & fm_u$date < as.Date("1989-12-01") # 1980-1989
+
+X_train <- X[train, ]
+y_train <- y[train]
+X_val   <- X[val, ]
+y_val   <- y[val]
+```
+
+```{r}
+mean(y_train)
+mean(y_val)
+```
+
+- Both of these means are close to zero, which shows that the unemployment rate over each period is relatively stable
+
+### 2.2
+
+```{r}
+#| echo: false
+
+grid <- 10^seq(2, -3, length.out = 60)
+
+fit_lasso <- glmnet(X_train, y_train, alpha = 1, lambda = grid)
+fit_ridge <- glmnet(X_train, y_train, alpha = 0, lambda = grid)
+
+validation <- bind_rows(
+  tibble(method = "Lasso", lambda = grid,
+         rmse = sqrt(colMeans((y_val - predict(fit_lasso, X_val))^2))),
+  tibble(method = "Ridge", lambda = grid,
+         rmse = sqrt(colMeans((y_val - predict(fit_ridge, X_val))^2))))
+
+ggplot(validation, aes(lambda, rmse, color = method)) +
+  geom_line() +
+  scale_x_log10() +
+  labs(title = "Validation RMSE, 1980-1989",
+       x = "lambda (log scale)", y = "RMSE", color = NULL) +
+  theme_minimal()
+
+lam_lasso <- grid[which.min(validation$rmse[validation$method == "Lasso"])]
+lam_ridge <- grid[which.min(validation$rmse[validation$method == "Ridge"])]
+c(lasso = lam_lasso, ridge = lam_ridge)
+```
+
+- Lasso chooses a value of 0.0126, and ridge chooses a value of 0.287
+
+- The validation RMSE at the extrema of lambda increase significantly compared to their troughs at the optimal points of lambda. For the ridge, the change is smoother, whereas the lasso model has a large plateau. This occurs because the extreme values of lambda are not the most useful modeling tools in this insntance and leave forecastable information out of consideration.
+
+### 2.3
+
+```{r}
+#| echo: false
+
+first <- fm_u$date < as.Date("1989-12-01")
+b <- coef(glmnet(X[first, ], y[first], alpha = 1, lambda = grid), s = lam_lasso)
+
+kept <- tibble(series = rownames(b), beta = b[, 1]) |>
+  filter(series != "(Intercept)", beta != 0) |>
+  arrange(desc(abs(beta)))
+
+kept |> knitr::kable(digits=6)
+nrow(kept)
+```
+
+- The lasso keeps 19 of the 121 series. These are: USTPU, NDMANEMP, IPMAT, HOUSTW, and CUSR0000SAS. The signs of the parameters on each of these indicators are sensible, based on the FRED appendix information, especially given that the CPI of services went up as we would expect with inflation. UNRATE is not amongst the kept series.
+
+### 2.4
+
+#### a.
+
+```{r}
+#| echo: false
+
+origins <- which(fm_u$date >= as.Date("1989-12-01"))
+own <- X[, "UNRATE"]           # this month's change in unemployment, for the AR(1)
+
+e_ar <- e_ridge <- e_lasso <- n_kept <- numeric(length(origins))
+for (j in seq_along(origins)) {
+  T <- origins[j]
+  tr <- 1:(T - 1)               # rows in this training sample
+  e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+  f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+  f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+  e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam_ridge)
+  e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam_lasso)
+  n_kept[j] <- sum(coef(f_l, s = lam_lasso)[-1] != 0)
+}
+
+unrate_results <- tibble(
+  Model = c("AR(1)", "Ridge", "Lasso"),
+  RMSE = sqrt(c(mean(e_ar^2), mean(e_ridge^2), mean(e_lasso^2))),
+  MAE = c(mean(abs(e_ar)), mean(abs(e_ridge)), mean(abs(e_lasso))))
+
+unrate_results <- readRDS("results/unrate_results.rds")
+unrate_results |> knitr::kable(digits = 3)
+```
+
+- There are three forecasting models in this horse race. The lasso model has the lowest RMSE and therefore the best assumed predictive power, reducing the RMSE 10.53% relative to the AR(1) model.
+
+#### b.
+
+```{r}
+#| echo: false
+forecast::dm.test(e_ar, e_lasso, h = 1, power = 2)
+```
+
+- We reject the null hypothesis of equal predictive power at the 5% significance level
+
+#### c.
+
+```{r}
+#| echo: false
+
+plot(fm_u$date[origins], n_kept,
+     type = "l",
+     col = "hotpink",
+     lwd = 2,
+     xlab = "Date",
+     ylab = "Number of Kept Series",
+     main = "Number of Predictors Chosen by Lasso Over Time")
+```
+
+- Based on the produced plot, the number of predictors selected by lasso has a significant amount of variance over time. Following 2000, the average number of predictors selected seems to decrease. In general, this variance likely reflects the sensitivity of the lasso model to the economic conditions of a given time.
+
+### 2.5
+
+```{r}
+#| echo: false
+
+penalized_race_UNRATE <- readRDS(("results/penalized_race(UNRATE).rds"))
+penalized_race_UNRATE |> knitr::kable(digits=3)
+
+penalized_race_HOUST <- readRDS(("results/penalized_race(HOUST).rds"))
+penalized_race_HOUST |> knitr::kable(digits=3)
+```
+
+- In predicting HOUST, lasso has a lower RMSE than ridge, indicating that it performs better. This is likely a result of the ridge model's tendency to shrink the impact of its parameters toward zero. Given that we know this month's value is the single best predictor of next month's value, models like lasso and AR(1) that can account for this kind of influence are better predictive models in this situation.
+
+## Peak Electricity Demand
+
+### 3.1
+
+```{r}
+#| include: false
+
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,          # peak half-hourly demand (GW)
+            Temp = max(Temperature),           # daily max temperature (C)
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),       # day of the week
+         Lag1 = lag(Peak, 1),                  # yesterday's peak
+         Lag7 = lag(Peak, 7),                  # peak one week ago
+         TempLag1 = lag(Temp, 1)) |>           # yesterday's max temperature
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+```
+
+```{r}
+#| echo: false
+plot(elec$Temp, elec$Peak,
+     main = "Peak vs. Temperature",
+     xlab = "Temperature",
+     ylab = "Peak",
+     pch = 19,
+     col = "hotpink")
+```
+
+- It has this curve because the highest and lowest temperatures imply greater electricity demand to either cool or warm buildings, meaning that we see curvature where the middle temperatures require the lowest peak electricity demand.
+
+### 3.2
+
+```{r}
+#| echo: false
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+best <- xgb_grid[1, ]
+
+xgb_grid |> knitr::kable(digits=3)
+```
+
+- The code tries twelve combinations, with the winning set being the combination of Depth = 2, ETA = 0.3, and Rounds = 100. In general, deeper trees do worse.
+
+### 3.3
+
+#### a.
+
+```{r}
+#| echo: false
+
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+
+elec_accuracy(elec_fc) |> knitr::kable(digits=3)
+
+```
+
+- Of the five models put through the horse race, the boosting model performs the best, with an RMSE of 0.318. These results demonstrate a more nuanced prediction than what we found in class for total daily demand because it accounts for the specific moment in which the grid experiences the most usage that day. If a grid cannot handle that moment, then the predicition of total daily usage is near-useless.
+
+#### b.
+
+```{r}
+#| echo: false
+elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013])) |> knitr::kable(digits=3)
+```
+
+- I see that for each of the days in 2014 where the peak was higher than the 2012-2013 peak, both the forest and boosting models estimated a value lower than the 2012-2013 peak and therefore had no chance of estimating accurately the 2014 peak on that day. Although trees are a non-linear appraoch to economic forecasting, they can struggle to predict values outside of the range of previous values. In this instance, this led to an underestimation of peak electricity demand, which would be very important to a grid operator because they may now be inadequately prepared to handle that date's electricity demand because of inaccurate modeling. This could result in power shortages for many individuals and impact things like public safety.
+
+### 3.4
+
+```{r}
+#| echo: false
+
+features2 <- c(features, "TempLag1")       # add yesterday's temperature
+
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+elec_accuracy(elec_fc2) |> knitr::kable(digits=3)
+```
+
+- After adding TempLag1, the quadratic model now has better predictive power than the boosted model. The quadratic model's RMSE decreased by 0.065, and the boosted model's RMSE shrank by 0.018. This reflects how, while fancier models can help draw out forecastable material from datasets, building more efficient, better features is essential to properly use this material and extract as much predicitve power as possible.
+
+## Forecasting Recessions
+
+### 4.1
+
+```{r}
+#| include: false
+
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+```
+
+- All the data gets read in correctly!
+
+### 4.2
+
+```{r}
+#| echo: false
+
+library(knitr)
+
+rec_fc_3 <- readRDS("results/rec_fc_3.rds")
+rec_fc_3 |> 
+  head(3) |>
+  knitr::kable(digits=3, caption = "Short Horizon")
+
+rec_fc_12 <- readRDS("results/rec_fc_12.rds")
+rec_fc_12 |> 
+  head(3) |>
+  knitr::kable(digits=3, caption = "Long Horizon")
+```
+
+### 4.3
+
+#### a.
+
+```{r}
+#| echo: false
+
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3) |> knitr::kable(digits=3, caption = "Short Horizon")
+score(rec_fc_12) |> knitr::kable(digits=3, caption = "Long Horizon")
+
+```
+
+- At h=3, logit_unemp is the best predictor. At h=12, logit_term is the best predictor. Only logit_both beats the benchmark Brier score at both horizons, but the best predictor may change with horizons, because different economic conditions become more or less important at different horizons. Logit_unemp, for example, may be less useful at the 12-month horizon because it will forecast a long-term variable based on potentially 15-month old data. Different horizons require different predictors.
+
+#### b.
+
+- The random forest model has generally less predicitve power than the logit models, but it is more stable. A flexibile machine learning model may struggle in this instance because it cannot account for the recessions that arise as a result of certain economic conditions. At each of the six recessions in this period, these models must recalibrate and reasses.
+
+### 4.4
+
+#### a.
+
+```{r}
+#| echo: false
+
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "hotpink") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+```
+
+- In general, the forecast gives no warning that a recession is on the way before one is officially declared to have begun. The probability begins to rise usually in the middle of the period marked to be a recession, or just after (in the case of COVID-19). As such, policy makers must consider the forecast continuously rather than assuming it to be the best predictor of the odds of a recession happening. This implies that policymakers should undertake consistent reviews of the economy in order to determine when a recession may be most likely to occur.
+
+#### b.
+
+```{r}
+#| echo: false
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3,
+     legacy.axes = TRUE,
+     col = "hotpink",
+     lwd = 2)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y)) |>
+  knitr::kable(digits=6)
+```
+
+- The forecasts are variably well calibrated. In the (0.1, 0.2\] bin, forecasts are just about accurate and so well calibrated. Forecasts overpredict recessions in the bins (0, 0.1\] and (0.4, 1\], and the forecasts underpredict recessions in the bin (0.2, 0.4\].
+
+#### c.
+
+```{r}
+#| echo: false
+
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25)) |>
+  knitr::kable(digits=3)
+
+```
+
+- These numbers suggest that in 49.1% of instances, the manufacturer will cut back production and a recesiion will occur. In the other instances, the manufacturer will cut back production but a recession will not follow. That being said, if a missed recession is more costly than a false alarm, the manufacturer should lower its 25% threshold so that they account for the possibility of a recession occurring in as many cases as possible in order to avoid the costs associated with a missed recession.
+
+## Reflection
+
+I would say that this problem set demonstrated what we talked about in class: that a fancier model is not necessarily indicative of a better model or greater forecasting ability. For example, in the section of the problem set regarding electricity demand, we saw how the boosting model and the quadratic model actually traded places in terms of forecasting success after the inclusion of a new feature, the lagged temperature. Because of this, I would imagine that machine learning models may outperform simpler models when there are many potential predictors in a complex, shifting environment. Conversely, simpler models are more likely to do better when predictive patterns are stable. This reflects the fact that complexity does not inherently mean accuracy, and we have to be careful forecasters when we consider the benefits and costs of a set of models. Tests like the ones we ran in this problem set give us the tools to be exactly those kinds of forecasters.
